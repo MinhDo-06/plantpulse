@@ -338,7 +338,7 @@
           },
           "direction": "backward",
           "editorMode": "code",
-          "expr": "{service=~\".+\"} |= \"trace_id\" != \"aiokafka\"",
+          "expr": "{service=~\"receiver|storage|storage-worker|processing\"} |~ \"trace_id|trace id\" != \"aiokafka\"",
           "queryType": "range",
           "refId": "A"
         }
@@ -424,7 +424,7 @@
           },
           "direction": "backward",
           "editorMode": "code",
-          "expr": "{service=~\".+\"} != \"aiokafka\" |= \"$search\"",
+          "expr": "{service=~\"receiver|storage|storage-worker|processing\"} != \"aiokafka\" |= \"$search\"",
           "queryType": "range",
           "refId": "A"
         }

@@ -4,22 +4,73 @@ Services (Docker Compose):
 
 | Service | Port | Role |
 |---|---|---|
-| receiver | 8080 | Accepts precipitation and soil-moisture events, adds a trace_id, forwards to storage |
-| storage | internal | Stores events in MySQL; `GET /sensor/<type>?after=` returns events recorded after a timestamp |
+| receiver | 8080 | Accepts `POST /sensor/precipitation` and `/sensor/soil-moisture`, adds a trace_id, produces to Kafka (Lab 9) |
+| storage-worker | none | Consumes both Kafka topics (group `storage_worker_group`), writes MySQL, commits offsets manually; creates topics at startup |
+| storage | internal 8090 | Read-only API over MySQL; `GET /sensor/<type>?after=` returns events recorded after a timestamp |
 | processing | 8100 | Polls storage every `INTERVAL_SECONDS`, updates statistics in a JSON file, serves `GET /stats` |
 | db | internal | MySQL 8 |
+| redpanda | internal 9092, metrics 9644 | Kafka broker; topics `precipitation`, `soil-moisture` (Lab 9) |
+| redpanda-console | 8086 | Optional topic browser (Lab 9, debugging only) |
+| prometheus | internal 9090 | Scrapes Redpanda metrics `redpanda:9644` every 5s (Lab 11) |
+| loki | internal 3100 | Stores container logs (Lab 11) |
+| alloy | 12345 | Reads container logs via the Docker socket, pushes to Loki (Lab 11) |
+| grafana | 3000 | Dashboard "ACIT3855 Monitor"; data sources and dashboard provisioned from `grafana/` so they survive `down -v` (Lab 11) |
 
-Run: `docker compose up -d --build`, then `run-jmeter.bat`, then check `http://localhost:8100/stats`.
-Reset everything (DB and stats together): `docker compose down -v`.
+Data path: receiver → Kafka → storage-worker → MySQL → storage API → processing. The receiver never calls storage.
+
+### Ports and URLs
+
+| Open on the host | URL |
+|---|---|
+| receiver Swagger UI | http://localhost:8080/ui |
+| processing stats / Swagger UI | http://localhost:8100/stats · http://localhost:8100/ui |
+| Grafana | http://localhost:3000 (admin / `GRAFANA_PASSWORD` from `.env`) |
+| Redpanda Console | http://localhost:8086 |
+| Alloy UI | http://localhost:12345 |
+
+Internal only (Docker network, not published): storage 8090, db 3306, redpanda 9092 (Kafka) / 9644 (metrics) / 8081 / 8082, prometheus 9090, loki 3100. Redpanda's external listener 19092 is configured but not published.
+
+### Config files
+
+| What | File |
+|---|---|
+| Services, ports, env, restart, healthchecks | `docker-compose.yml` |
+| Processing poll interval | `INTERVAL_SECONDS` in `docker-compose.yml` |
+| Prometheus scrape target and interval (5s) | `prometheus/prometheus.yml` |
+| Alloy log shipping (Docker socket → Loki, labels `container`, `service`) | `prometheus/config.alloy` |
+| Loki | image default, no file |
+| Grafana data sources / dashboard | `grafana/provisioning/`, `grafana/dashboards/acit3855.json` |
+
+### Where data lives (Docker named volumes)
+
+| Volume | Holds |
+|---|---|
+| `db_data` | MySQL tables |
+| `redpanda` | Kafka topics and consumer-group offsets |
+| `processing_data` | `/data/statistics.json` |
+| `grafana-storage` | Grafana internal state |
+
+Run: `docker compose up -d --build`, then `run-jmeter.bat`, then check `http://localhost:8100/stats` and Grafana on `http://localhost:3000`.
+Reset everything (DB, stats, Kafka, Grafana state): `docker compose down -v`.
+
+## Startup checks (refuse to start)
+
+Lab 10 asks for one consistent startup behaviour. Chosen: refuse to start, and Docker `restart: on-failure` (own choice, not in the lab PDF) retries until the dependency is back. Checks run only at container start.
+
+| Service | Checks | Log line |
+|---|---|---|
+| receiver | Kafka (`producer.start()`) | `Kafka unavailable, refusing to start` |
+| storage | MySQL (`create_all`) | `Database unavailable, refusing to start` |
+| storage-worker | MySQL, then Kafka (`list_topics` + `ensure_topics`) | either of the above |
+| processing | storage API | `Storage unavailable, refusing to start` |
 
 ## Resilience policy (Lab 10, Part 1 decisions)
 
-Startup: every service **refuses to start** if its dependency is missing (log reason, exit non-zero);
-Docker `restart: on-failure` retries it with backoff.
+Startup: see "Startup checks" above.
 
 | Dependency down | Service affected | Behaviour during outage | Data loss | Recovery action |
 |---|---|---|---|---|
-| Kafka | receiver | POST endpoints return HTTP 503 (degraded mode) | Client gets 503, but aiokafka keeps the event buffered and delivers it after a short outage (tested: 20s; longer not tested); it is lost if the receiver stops first, and a client retry stores it twice (new trace_id) | aiokafka reconnects on its own; sends resume normally |
+| Kafka | receiver | POST endpoints return HTTP 503 (degraded mode) | Client gets 503, but aiokafka keeps the event buffered and delivers it after Kafka returns (tested: 20-25s). aiokafka only expires a batch after `request_timeout_ms` (10s) when the partition has no known leader; during a broker outage it keeps the last leader, so batches wait (from aiokafka 0.15 source, not tested beyond 25s). It is lost if the receiver stops first, and a client retry stores it twice (new trace_id) | aiokafka reconnects on its own; sends resume normally |
 | Kafka | storage-worker | No new messages to consume (not degraded); GET endpoints unaffected | None | Consumer resumes from last committed offset |
 | MySQL | storage-worker | Stops advancing Kafka offset; after 5 attempts (~30s) exits and Docker restarts it; messages stay pending in Kafka | None | Replays all pending messages to the database |
 | MySQL | storage (API) | GET endpoints return HTTP 503; processing pauses (not affected otherwise) | None | Polling resumes from last `?after=` timestamp |
